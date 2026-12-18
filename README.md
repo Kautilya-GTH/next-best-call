@@ -172,4 +172,4 @@ No real data, warehouse connectors, CRM or chat integrations, LLM calls, model t
 
 ## License
 
-PLACEHOLDER. See LICENSE.
+MIT. See [LICENSE](LICENSE).
