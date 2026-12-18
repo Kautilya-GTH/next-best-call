@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,7 @@ name = "next-best-call"
 version = "0.2.0"
 description = "Next Best Call: per-product account prioritization with a suggestion lifecycle (synthetic-data reference implementation)"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0"]
 
