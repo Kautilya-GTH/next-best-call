@@ -1,7 +1,9 @@
 """Seeded synthetic data generator.
 
-Writes accounts.csv and signals.csv. Output depends only on (seed, n_accounts,
-n_owners): the same arguments always produce byte-identical files.
+Writes accounts.csv, signals.csv and products.csv. Output depends only on
+(seed, n_accounts, n_owners): the same arguments always produce byte-identical files.
+products.csv uses its own random stream, so accounts.csv and signals.csv are
+unchanged from v1 for the same seed.
 All distributions and ranges below are PLACEHOLDER values.
 
 Usage:
@@ -25,6 +27,10 @@ ACCOUNT_FIELDS = [
     "active_users", "seats_purchased", "region",
 ]
 SIGNAL_FIELDS = ["account_id", "signal_name", "value"]
+PRODUCT_FIELDS = [
+    "account_id", "product", "seats_purchased", "active_users", "usage_score", "observed_on",
+]
+PRODUCTS = ["core", "forms", "integrations"]   # PLACEHOLDER product names
 
 BOOL_SIGNALS = {                 # signal -> probability of true (PLACEHOLDER)
     "has_budget_signal": 0.5,
@@ -74,6 +80,27 @@ def generate(
     return accounts, signals
 
 
+def generate_products(seed: int = DEFAULT_SEED, n_accounts: int = DEFAULT_ACCOUNTS) -> list[dict]:
+    """Per-product usage rows. Every account owns 1-3 products (PLACEHOLDER mix)."""
+    rng = random.Random(f"products-{seed}")
+    rows: list[dict] = []
+    for i in range(1, n_accounts + 1):
+        account_id = f"A{i:04d}"
+        owned = sorted(rng.sample(PRODUCTS, rng.randint(1, len(PRODUCTS))))
+        for product in owned:
+            seats = rng.choice([0] + [rng.randint(5, 300)] * 9)
+            active = rng.randint(0, int(seats * 1.2)) if seats else 0
+            rows.append({
+                "account_id": account_id,
+                "product": product,
+                "seats_purchased": str(seats),
+                "active_users": str(active),
+                "usage_score": str(rng.randint(0, 100)),
+                "observed_on": f"2026-01-{rng.randint(1, 28):02d}",
+            })
+    return rows
+
+
 def write_csv(path: Path, fields: list[str], rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as fh:
@@ -87,12 +114,14 @@ def write_dataset(
     seed: int = DEFAULT_SEED,
     n_accounts: int = DEFAULT_ACCOUNTS,
     n_owners: int = DEFAULT_OWNERS,
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path]:
     accounts, signals = generate(seed, n_accounts, n_owners)
     a_path, s_path = out_dir / "accounts.csv", out_dir / "signals.csv"
+    p_path = out_dir / "products.csv"
     write_csv(a_path, ACCOUNT_FIELDS, accounts)
     write_csv(s_path, SIGNAL_FIELDS, signals)
-    return a_path, s_path
+    write_csv(p_path, PRODUCT_FIELDS, generate_products(seed, n_accounts))
+    return a_path, s_path, p_path
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -102,8 +131,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--owners", type=int, default=DEFAULT_OWNERS)
     parser.add_argument("--out", type=Path, default=Path("data"))
     args = parser.parse_args(argv)
-    a_path, s_path = write_dataset(args.out, args.seed, args.accounts, args.owners)
-    print(f"wrote {a_path} and {s_path}")
+    for path in write_dataset(args.out, args.seed, args.accounts, args.owners):
+        print(f"wrote {path}")
 
 
 if __name__ == "__main__":

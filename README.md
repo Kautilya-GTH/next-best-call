@@ -1,61 +1,117 @@
-# nbc-mvp: signal-based account prioritization
+# Next Best Call (NBC)
 
-A small, deterministic engine. It scores accounts against several opportunity
-types, ranks the top N per owner, writes a plain-text digest for each owner,
-and records owner feedback so actioned accounts drop out of later digests.
+**Tells every salesperson which customer to contact next, what to offer, and why.**
 
-All data is synthetic. Every opportunity type, signal name, weight and
-threshold is a **PLACEHOLDER** to be replaced with your own values.
+NBC scores each account and product against a set of offer types, ranks the offers inside each account, ranks the accounts for each rep, and gives every rep one prioritized list with a plain-language reason for every suggestion. Reps accept, snooze or decline each suggestion, and a manager dashboard shows whether the list is actually being used.
+
+> **About this repo.** This is a public reference implementation of the ideas behind NBC, written to show the design. It runs on **synthetic data only**. It contains no employer code, data, customer names, product names or real offer types. Every signal, weight, threshold and product name is a `PLACEHOLDER`.
+
+## v1 → v2
+
+| | v1: account digest | v2: per-product worklist |
+|---|---|---|
+| Unit of suggestion | account | account × product × offer type |
+| Delivery | one daily digest per owner (Slack-style) | one ranked worklist per rep (CRM-style) |
+| Ranking | accounts by priority | offers inside each account, then accounts per rep |
+| Rep actions | taken / not applicable (account-wide) | accept (linked to a deal), snooze 30/60/90 days, decline with a reason, feedback |
+| Handled items | account excluded for good | hidden **before** ranking, so the next-best offer moves up; snoozed items return with their history |
+| Weights and rules | YAML file | settings tables, editable without a rebuild |
+| Ownership | from the input file | refreshed from the account owner on every run |
+| Oversight | none | manager dashboard: action rate, time to act, stale items, decline reasons, feedback |
+| Command | `nbc digest` | `nbc recommend`, `nbc act`, `nbc dashboard`, `nbc settings` |
+
+Both versions run from the same code, so you can compare them side by side.
+
+## How it works
+
+```
+ accounts.csv   signals.csv   products.csv          settings tables (seeded from YAML)
+      │              │              │                 weights · gates · policy
+      └──────────────┴──────┬───────┘                          │
+                            ▼                                   ▼
+                  score every account × product × offer type ◄──┘
+                            │   (gate off or score 0 → offer doesn't apply)
+                            ▼
+      hide accepted / declined / still-snoozed suggestions   ◄── suggestion_actions
+                            │
+                            ▼
+        rank offers inside each account → rank accounts per rep (top N)
+                            │
+                            ▼
+     out/<rep>/worklist.md: offers + reason + dated evidence + history
+                            │
+                            ▼
+   rep acts (accept · snooze · decline · feedback) ──► nbc dashboard (manager view)
+```
+
+**Judgment vs policy.** Scoring decides which offers fit. Policy (weights, gates, how many accounts and offers to show, when a suggestion is stale) lives in settings tables, so the team can tune it without touching code. In the production system the judgment step is an AI agent that reads account signals, decides which offers apply and writes the reasons. In this repo, deterministic scoring and fixed templates stand in for that step, so everything runs offline and the tests are exact.
 
 ## Quick start
 
 ```bash
 pip install -e ".[dev]"
 
-python -m src.cli generate --seed 42 --out data/          # synthetic CSVs
-python -m src.cli digest --data data/ \
-    --config config/weights.example.yaml \
-    --db out/nbc.sqlite --out out/ --top-n 3              # out/<owner_id>/digest.md
+python -m src.cli generate --seed 42 --out data/            # synthetic CSVs
 
-python -m src.cli feedback --db out/nbc.sqlite \
-    --account A0021 --owner O01 --action taken --note "followed up"
-python -m src.cli digest --db out/nbc.sqlite               # A0021 is now excluded
+# v2: per-product worklists
+python -m src.cli recommend --data data/ --db out/nbc.sqlite --out out/ --as-of 2026-02-01
+python -m src.cli act --db out/nbc.sqlite --suggestion A0011:forms:adoption --owner O01 \
+    --action snooze --days 30 --on 2026-02-01
+python -m src.cli act --db out/nbc.sqlite --suggestion A0016:core:expansion --owner O01 \
+    --action accept --deal D-1001 --on 2026-02-03
+python -m src.cli recommend --data data/ --db out/nbc.sqlite --out out/ --as-of 2026-02-10
+python -m src.cli dashboard --db out/nbc.sqlite --as-of 2026-03-01
+
+# tune policy without a code change
+python -m src.cli settings show --db out/nbc.sqlite
+python -m src.cli settings set-rule --db out/nbc.sqlite expansion seat_utilization --weight 2
+python -m src.cli settings set --db out/nbc.sqlite offers_per_account 2
+
+# v1: account digest
+python -m src.cli digest --data data/ --config config/weights.example.yaml \
+    --db out/v1.sqlite --out out/ --top-n 3          # out/<owner_id>/digest.md
 
 ruff check . && pytest -q
 ```
 
-## Architecture
+### Example worklist (synthetic)
 
 ```
- data/generate_dummy.py (seeded)
-          │
-          ▼
- accounts.csv   signals.csv        config/weights.yaml
-          │         │                     │
-          └────┬────┘                     │
-               ▼                          ▼
-        src/ingest.py ──────────── load_config()
-   Account, raw signals, Config
-               │         └──────────► sql/schema.sql (SQLite: accounts, signals)
-               ▼
-        src/scoring.py
-   normalize() → gate check → Σ(norm × weight) per type
-               │
-               ▼                     ┌──────────────────────────┐
-        src/ranking.py ◄─────────────┤ src/feedback.py (SQLite) │◄── cli feedback
-   exclude → MIN_VALUE(arr) →        │ feedback table           │
-   priority → dedup → top-N/owner    │ v_excluded_accounts view │
-               │                     └──────────────────────────┘
-               ▼
-        src/enrichment.py  (string templates, no LLM)
-               │
-               ▼
-        src/digest.py  →  out/<owner_id>/digest.md
+# Next best calls: O01 (2026-02-01)
+
+| Rank | Account | Priority | Top offer |
+|-----:|---------|---------:|-----------|
+| 1 | A0011 | 1.093 | adoption (forms) |
+| 2 | A0021 | 1.063 | adoption (forms) |
+| 3 | A0016 | 1.039 | expansion (core) |
+
+## 2. A0021
+1. **adoption – forms** (score 0.798, id `A0021:forms:adoption`)
+   forms usage score is 93/100 with 84 active users. Top drivers: usage_score (+0.56), ...
+   Evidence: forms usage snapshot 2026-01-07; account data as of 2026-02-01.
+2. **expansion – forms** (score 0.666, id `A0021:forms:expansion`)
+   53% of 158 forms seats are in use; account ARR $130,000. ...
 ```
 
-`src/cli.py` connects all the stages: `generate`, `digest` and `feedback`.
+## Suggestion lifecycle (v2)
 
-## Business rules
+| Action | Rule | Effect on the next run |
+|---|---|---|
+| accept | must be linked to an open deal (`--deal`) | hidden for good |
+| snooze | 30, 60 or 90 days | hidden until the date, then back with its history |
+| decline | must give a reason from a fixed list | hidden for good; reason counted on the dashboard |
+| feedback | free-text note | never hides anything; shown on the dashboard for tuning |
+
+The latest accept, snooze or decline decides a suggestion's state. Suggestion IDs are `account:product:offer_type`, and each suggestion belongs to the account's current owner, so a reassigned account moves its suggestions with it.
+
+## Manager dashboard (v2)
+
+Per rep: suggestions shown, how many were acted on, action rate, accepted / snoozed / declined, median days from first shown to first action, and stale suggestions (still on the list, untouched for `stale_days`). It also lists decline reasons and the latest feedback notes.
+
+## Scoring rules (shared by v1 and v2)
+
+v2 scores each product separately: `seat_utilization` and `usage_score` come from the product's own row in `products.csv`, and the other signals come from the account. Offers that are gated off or score 0 don't apply. Account priority is `top + 0.3·second + 0.1·third` over the account's visible offers.
+
 
 | Rule | Behaviour | Source |
 |---|---|---|
@@ -76,88 +132,44 @@ ruff check . && pytest -q
 | Score floor | none: an owner with few candidates still gets a full top N, even if some scores are 0 | decided |
 | Feedback | any `taken` / `not_applicable` row excludes the account for **all** owners, permanently | spec + decided |
 
-## Configuration (`config/weights.example.yaml`)
 
-```yaml
-min_value: 10000          # PLACEHOLDER
-renewal_k: 60             # PLACEHOLDER
-money_cap: null           # e.g. 1.0 caps money at 100k; null = no cap
-normalize_weights: true   # rescale weights to sum to 1 per type
-top_n: 3
-signals:                  # signal_name -> bool | money | percent | renewal
-  has_budget_signal: bool
-opportunity_types:        # type -> gate (a bool signal, or omit for ungated)
-  expansion: {gate: has_budget_signal}
-rules:                    # the four spec fields
-  - {opportunity_type: expansion, signal_name: seat_utilization, weight: 1.0, enabled: true}
+## Settings (v2)
+
+`nbc recommend` seeds the settings tables from `config/weights.example.yaml` on its first run. After that the database is the source of truth.
+
+| Table | Holds |
+|---|---|
+| `settings` | `min_value`, `renewal_k`, `money_cap`, `top_n`, `normalize_weights`, `offers_per_account`, `stale_days` |
+| `setting_signals` | each signal's kind: bool, money, percent, renewal |
+| `setting_offer_types` | offer types and their gate signal |
+| `setting_rules` | weight and on/off flag per (offer type, signal) |
+
+## Project layout
+
 ```
-
-## Module interfaces
-
-```python
-# src/ingest.py
-@dataclass(frozen=True) class Account: account_id, owner_id, arr, days_to_renewal,
-    usage_score, active_users, seats_purchased, region; seat_utilization -> float
-@dataclass(frozen=True) class Rule: opportunity_type, signal_name, weight, enabled
-@dataclass(frozen=True) class Config: min_value, renewal_k, top_n, signal_kinds, gates, rules
-def load_accounts(path: Path) -> list[Account]
-def load_signals(path: Path) -> dict[str, dict[str, str | None]]
-def load_config(path: Path) -> Config
-def account_signal_values(account: Account, signals: dict[str, str | None]) -> dict[str, str | None]
-def load_into_db(conn: sqlite3.Connection, accounts: list[Account], signals: dict) -> None
-
-# src/scoring.py
-def parse_bool(raw: str | None) -> bool
-def normalize(raw: str | None, kind: str, renewal_k: float) -> float
-@dataclass(frozen=True) class TypeScore: opportunity_type, score, gated_off, contributions
-def score_type(values: dict[str, str | None], otype: str, config: Config) -> TypeScore
-def score_account(account: Account, signals: dict, config: Config) -> dict[str, TypeScore]
-def score_all(accounts: list[Account], signals: dict, config: Config) -> dict[str, dict[str, TypeScore]]
-
-# src/ranking.py
-def priority(scores: Iterable[float]) -> float
-@dataclass(frozen=True) class RankedRow: owner_id, account_id, rank, best_type,
-    best_score, priority, type_score
-def best_type(type_scores: dict[str, TypeScore]) -> TypeScore
-def rank_accounts(accounts, scores, *, top_n: int, min_value: float,
-                  excluded: set[str] = frozenset()) -> dict[str, list[RankedRow]]
-
-# src/enrichment.py
-def explain(row: RankedRow, account: Account) -> str
-
-# src/digest.py
-def render_digest(owner_id: str, rows: list[RankedRow], accounts: dict[str, Account]) -> str
-def write_digests(ranked: dict[str, list[RankedRow]], accounts: list[Account], out_dir: Path) -> list[Path]
-
-# src/feedback.py
-def connect(db_path: Path | str) -> sqlite3.Connection
-def init_db(conn: sqlite3.Connection) -> None
-def record_feedback(conn, account_id: str, owner_id: str, action: str,
-                    note: str = "", created_at: datetime | None = None) -> None
-def excluded_accounts(conn: sqlite3.Connection) -> set[str]
-
-# src/cli.py
-def run_digest(data_dir: Path, config_path: Path, db_path: Path, out_dir: Path,
-               top_n: int | None = None) -> list[Path]
-def main(argv: list[str] | None = None) -> int
+data/generate_dummy.py   seeded synthetic accounts, signals and per-product usage
+src/ingest.py            load CSVs and YAML config
+src/scoring.py           normalization and per-type scoring
+src/ranking.py           v1 account ranking (and the shared priority formula)
+src/digest.py            v1 digest output        src/feedback.py   v1 feedback
+src/products.py          v2 per-product usage
+src/recommend.py         v2 offers, in-account ranking, per-rep ranking
+src/lifecycle.py         v2 accept / snooze / decline / feedback and ownership
+src/settings.py          v2 settings tables
+src/worklist.py          v2 rep worklists with reasons, evidence and history
+src/dashboard.py         v2 manager dashboard
+src/cli.py               all commands
+sql/schema.sql           SQLite schema (v1 and v2 tables)
 ```
 
 ## Tests
 
-| File | Covers |
-|---|---|
-| `tests/test_end_to_end.py` | same seed gives identical CSVs, scores and digests; at most one row per account and ≤ N rows per digest; CLI feedback removes the account from the next run |
-| `tests/test_gates.py` | gate false, `0` or missing → exactly 0, for each gate in the test config and in the example config |
-| `tests/test_ranking.py` | priority formula, fewer than 3 types, tie-break by account_id regardless of input order, top-N per owner, dedup, MIN_VALUE, zero-score accounts can fill slots |
-| `tests/test_feedback.py` | both actions exclude, exclusion applies across owners, persists across connections, invalid action rejected |
-| `tests/test_weight_normalization.py` | weights sum to 1 per type, ratios within a type preserved, disabled/negative/all-zero weights, flag off, every type tops out at 1.0 when all its signals are at 1.0 |
-| `tests/test_normalization.py` | money cap on/off, zero values, missing signals, renewal cap (including days ≤ 0), seat_utilization with 0 seats and the 100% cap, disabled rules |
+102 tests cover scoring and normalization, gates, v1 ranking and feedback, per-product offers, hiding before ranking, the lifecycle rules (deal required, reasons required, snooze return with history, latest state wins), automatic ownership, settings round-trip and live rule changes, dashboard metrics, and determinism end to end.
 
 ## Non-goals
 
-No real data, warehouse connectors, chat or workflow integrations, ML,
-auto-tuning or churn modelling.
+No real data, warehouse connectors, CRM or chat integrations, LLM calls, model training or contact discovery. Those belong to the production system; this repo shows the ranking, lifecycle and governance design they plug into.
 
 ## License
 
-PLACEHOLDER. See `LICENSE`.
+PLACEHOLDER. See LICENSE.
